@@ -2,7 +2,7 @@ import type { Response } from "express";
 import type { RowDataPacket, ResultSetHeader } from "mysql2";
 import { pool } from "../db";
 import type { AuthedRequest } from "../middleware/auth";
-
+import { visitsByMonth, employeeVisitsPdf, monthlyReportPdf } from "../controllers/wellnessReportController";
 const FACILITY_TYPES = ["Gym", "Swimming pool", "Sports club", "Other"];
 const BILLING_MODELS = ["Monthly flat fee", "Per visit", "Per member per month"];
 const AGREEMENT_STATUSES = ["Draft", "Active", "Expired", "Terminated"];
@@ -616,9 +616,23 @@ export async function activateAgreement(req: AuthedRequest, res: Response): Prom
       throw stop(409, "Another active agreement for this facility covers some of these dates.");
     }
 
-    await conn.query("UPDATE facility_agreements SET status = 'Active' WHERE agreement_id = ?", [id]);
+       await conn.query("UPDATE facility_agreements SET status = 'Active' WHERE agreement_id = ?", [id]);
     await conn.commit();
-    res.json({ message: "Agreement is now active" });
+
+    // Tell every active employee that this facility is now open to them
+    const [fac] = await pool.query<RowDataPacket[]>(
+      "SELECT name, facility_type FROM facilities WHERE facility_id = ?",
+      [cur.facility_id]
+    );
+    const [people] = await pool.query<RowDataPacket[]>(
+      "SELECT employee_id FROM employees WHERE status = 'Active'"
+    );
+    const title = `New benefit: ${fac[0].name}`;
+    const text = `The organization now has an agreement with ${fac[0].name} (${fac[0].facility_type}). You can enroll from the Wellness page.`;
+    for (const p of people) {
+      await notify(p.employee_id, "wellness", title, text, "/wellness");
+    }
+    res.json({ message: `Agreement is now active. ${people.length} employee(s) were notified.` });
   } catch (err) {
     await conn.rollback();
     const known = (err as { status?: unknown }).status;
@@ -730,91 +744,184 @@ function memberCode(facilityId: number, employeeId: number): string {
   return `FZ-${String(facilityId).padStart(2, "0")}-${String(employeeId).padStart(4, "0")}`;
 }
 
+
 async function enroll(
   facilityId: number,
   employeeId: number,
-  doneBy: number
+  doneBy: number,
+  byHR: boolean
 ): Promise<{ status: number; message: string }> {
   const conn = await pool.getConnection();
+
   try {
     await expireAgreements();
     await conn.beginTransaction();
 
     const [fac] = await conn.query<RowDataPacket[]>(
-      `SELECT f.name, f.status, f.opening_hours, f.access_instructions, f.address, ${IN_FORCE_SQL} AS available
-       FROM facilities f WHERE f.facility_id = ? FOR UPDATE`,
+      `SELECT f.name, f.status, f.opening_hours,
+              f.access_instructions, f.address,
+              ${IN_FORCE_SQL} AS available
+       FROM facilities f
+       WHERE f.facility_id = ?
+       FOR UPDATE`,
       [facilityId]
     );
-    if (!fac[0] || fac[0].status !== "Active" || !Number(fac[0].available)) {
+
+    if (
+      !fac[0] ||
+      fac[0].status !== "Active" ||
+      !Number(fac[0].available)
+    ) {
       await conn.rollback();
       return { status: 404, message: "Facility not found." };
     }
 
     const [emp] = await conn.query<RowDataPacket[]>(
-      "SELECT status FROM employees WHERE employee_id = ?",
+      `SELECT status
+       FROM employees
+       WHERE employee_id = ?`,
       [employeeId]
     );
+
     if (!emp[0] || emp[0].status !== "Active") {
       await conn.rollback();
-      return { status: 400, message: "Only active employees can enroll." };
+      return {
+        status: 400,
+        message: "Only active employees can enroll."
+      };
     }
 
     const code = memberCode(facilityId, employeeId);
+
     const [existing] = await conn.query<RowDataPacket[]>(
-      "SELECT enrollment_id, status FROM facility_enrollments WHERE facility_id = ? AND employee_id = ?",
+      `SELECT enrollment_id, status
+       FROM facility_enrollments
+       WHERE facility_id = ? AND employee_id = ?
+       FOR UPDATE`,
       [facilityId, employeeId]
     );
 
-    if (existing[0] && existing[0].status === "Active") {
-      await conn.rollback();
-      return { status: 409, message: "Already enrolled at this facility." };
+    if (existing[0]) {
+      if (existing[0].status === "Active") {
+        await conn.rollback();
+        return {
+          status: 409,
+          message: "Already enrolled at this facility."
+        };
+      }
+
+      if (existing[0].status === "Suspended") {
+        await conn.rollback();
+        return {
+          status: 400,
+          message: "This membership is suspended. Please contact HR."
+        };
+      }
+
+      if (existing[0].status === "Pending") {
+        await conn.rollback();
+        return {
+          status: 409,
+          message: "Your enrollment is waiting for HR approval."
+        };
+      }
     }
-    if (existing[0] && existing[0].status === "Suspended") {
-      await conn.rollback();
-      return { status: 400, message: "This membership is suspended. Please contact HR." };
-    }
+
+    const newStatus = byHR ? "Active" : "Pending";
 
     if (existing[0]) {
       await conn.query(
         `UPDATE facility_enrollments
-         SET status = 'Active', start_date = CURDATE(), end_date = NULL, member_code = ?, enrolled_by = ?
+         SET status = ?,
+             start_date = CURDATE(),
+             end_date = NULL,
+             member_code = ?,
+             enrolled_by = ?,
+             decision_reason = NULL
          WHERE enrollment_id = ?`,
-        [code, doneBy, existing[0].enrollment_id]
+        [
+          newStatus,
+          code,
+          doneBy,
+          existing[0].enrollment_id
+        ]
       );
     } else {
       await conn.query(
-        `INSERT INTO facility_enrollments (facility_id, employee_id, member_code, start_date, enrolled_by)
-         VALUES (?, ?, ?, CURDATE(), ?)`,
-        [facilityId, employeeId, code, doneBy]
+        `INSERT INTO facility_enrollments
+           (facility_id, employee_id, member_code,
+            start_date, status, enrolled_by)
+         VALUES (?, ?, ?, CURDATE(), ?, ?)`,
+        [facilityId, employeeId, code, newStatus, doneBy]
       );
     }
+
     await conn.commit();
 
-    const where = [
-      fac[0].address ? `Address: ${fac[0].address}.` : "",
-      fac[0].opening_hours ? `Hours: ${fac[0].opening_hours}.` : "",
-      fac[0].access_instructions ? `How to get in: ${fac[0].access_instructions}.` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    await notify(
-      employeeId,
-      "wellness",
-      `Welcome to ${fac[0].name}`,
-      `Your member code is ${code}. ${where}`,
-      "/wellness"
+    if (byHR) {
+      const where = [
+        fac[0].address
+          ? `Address: ${fac[0].address}.`
+          : "",
+        fac[0].opening_hours
+          ? `Hours: ${fac[0].opening_hours}.`
+          : "",
+        fac[0].access_instructions
+          ? `How to get in: ${fac[0].access_instructions}.`
+          : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      await notify(
+        employeeId,
+        "wellness",
+        `Welcome to ${fac[0].name}`,
+        `Your member code is ${code}. ${where}`,
+        "/wellness"
+      );
+
+      return {
+        status: 201,
+        message: `Enrolled. The member code is ${code}.`
+      };
+    }
+
+    // Notify HR about the pending enrollment request.
+    const [hrPeople] = await pool.query<RowDataPacket[]>(
+      "SELECT employee_id FROM users WHERE role = 'HR'"
     );
-    return { status: 201, message: `Enrolled. Your member code is ${code}.` };
+
+    for (const p of hrPeople) {
+      await notify(
+        p.employee_id,
+        "wellness",
+        "Enrollment request",
+        `An employee asked to join ${fac[0].name}. Please review it.`,
+        "/wellness/enrollments"
+      );
+    }
+
+    return {
+      status: 201,
+      message:
+        "Your request was sent. HR will confirm it, and you will be notified."
+    };
   } catch (err) {
     await conn.rollback();
-    console.error(err);
-    return { status: 500, message: "Database error" };
+    console.error("Facility enrollment failed:", err);
+
+    return {
+      status: 500,
+      message: "Database error"
+    };
   } finally {
     conn.release();
   }
 }
 
 export async function enrollMyself(req: AuthedRequest, res: Response): Promise<void> {
+  
   const facilityId = parseInt(String(req.params.id), 10);
   if (!facilityId) {
     res.status(400).json({ message: "Invalid facility id." });
@@ -825,7 +932,7 @@ export async function enrollMyself(req: AuthedRequest, res: Response): Promise<v
     res.status(404).json({ message: "No employee profile is linked to this account." });
     return;
   }
-  const result = await enroll(facilityId, me, req.user!.userId);
+    const result = await enroll(facilityId, me, req.user!.userId, false);
   res.status(result.status).json({ message: result.message });
 }
 
@@ -836,7 +943,7 @@ export async function enrollSomeone(req: AuthedRequest, res: Response): Promise<
     res.status(400).json({ message: "Choose a facility and an employee." });
     return;
   }
-  const result = await enroll(facilityId, employeeId, req.user!.userId);
+    const result = await enroll(facilityId, employeeId, req.user!.userId, true);
   res.status(result.status).json({ message: result.message });
 }
 
@@ -883,18 +990,18 @@ export async function changeEnrollment(req: AuthedRequest, res: Response): Promi
     res.status(400).json({ message: "Invalid enrollment id." });
     return;
   }
-  if (!["Active", "Suspended", "Ended"].includes(status)) {
-    res.status(400).json({ message: "Status must be Active, Suspended or Ended." });
+  if (!["Active", "Suspended", "Ended", "Rejected"].includes(status)) {
+    res.status(400).json({ message: "Status must be Active, Suspended, Ended or Rejected." });
     return;
   }
-  if (status !== "Active" && reason.length < 3) {
+  if ((status === "Suspended" || status === "Ended" || status === "Rejected") && reason.length < 3) {
     res.status(400).json({ message: "Please give a reason (at least 3 characters)." });
     return;
   }
 
   try {
     const [found] = await pool.query<RowDataPacket[]>(
-      `SELECT en.employee_id, en.status, f.name
+      `SELECT en.employee_id, en.status, en.member_code, f.name, f.address, f.opening_hours, f.access_instructions
        FROM facility_enrollments en JOIN facilities f ON f.facility_id = en.facility_id
        WHERE en.enrollment_id = ?`,
       [enrollmentId]
@@ -908,22 +1015,39 @@ export async function changeEnrollment(req: AuthedRequest, res: Response): Promi
       res.json({ message: "No changes", status });
       return;
     }
-    if (cur.status === "Ended") {
-      res.status(400).json({ message: "An ended membership cannot be changed. The person can enroll again." });
+    if (cur.status === "Ended" || cur.status === "Rejected") {
+      res.status(400).json({ message: `A${cur.status === "Ended" ? "n" : ""} ${cur.status.toLowerCase()} membership cannot be changed. The person can request again.` });
+      return;
+    }
+    if (status === "Rejected" && cur.status !== "Pending") {
+      res.status(400).json({ message: "Only a pending request can be rejected. Use Suspend or End for a member." });
       return;
     }
 
     await pool.query(
-      "UPDATE facility_enrollments SET status = ?, end_date = IF(? = 'Ended', CURDATE(), NULL) WHERE enrollment_id = ?",
-      [status, status, enrollmentId]
+      `UPDATE facility_enrollments
+       SET status = ?, end_date = IF(? = 'Ended', CURDATE(), NULL), decision_reason = ?
+       WHERE enrollment_id = ?`,
+      [status, status, status === "Active" ? null : reason, enrollmentId]
     );
 
-    if (status === "Suspended") {
-      await notify(cur.employee_id, "wellness", `${cur.name}: membership suspended`, `Your access is suspended. Reason: ${reason}. Please contact HR.`, "/wellness");
-    } else if (status === "Ended") {
-      await notify(cur.employee_id, "wellness", `${cur.name}: membership ended`, `Your membership has ended. Reason: ${reason}.`, "/wellness");
-    } else {
+    if (status === "Active" && cur.status === "Pending") {
+      const where = [
+        cur.address ? `Address: ${cur.address}.` : "",
+        cur.opening_hours ? `Hours: ${cur.opening_hours}.` : "",
+        cur.access_instructions ? `How to get in: ${cur.access_instructions}.` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      await notify(cur.employee_id, "wellness", `${cur.name}: enrollment approved`, `You are enrolled. Your member code is ${cur.member_code}. ${where}`, "/wellness");
+    } else if (status === "Active") {
       await notify(cur.employee_id, "wellness", `${cur.name}: access restored`, "Your access has been restored.", "/wellness");
+    } else if (status === "Rejected") {
+      await notify(cur.employee_id, "wellness", `${cur.name}: enrollment not approved`, `Your request was not approved. Reason: ${reason}.`, "/wellness");
+    } else if (status === "Suspended") {
+      await notify(cur.employee_id, "wellness", `${cur.name}: membership suspended`, `Your access is suspended. Reason: ${reason}. Please contact HR.`, "/wellness");
+    } else {
+      await notify(cur.employee_id, "wellness", `${cur.name}: membership ended`, `Your membership has ended. Reason: ${reason}.`, "/wellness");
     }
     res.json({ message: `Membership is now ${status}`, status });
   } catch (err) {
@@ -1005,9 +1129,17 @@ async function recordVisit(
       await conn.rollback();
       return { status: 400, message: "This person is not enrolled at this facility." };
     }
-    if (en[0].status === "Suspended") {
+        if (en[0].status === "Suspended") {
       await conn.rollback();
       return { status: 400, message: "This membership is suspended." };
+    }
+    if (en[0].status === "Pending") {
+      await conn.rollback();
+      return { status: 400, message: "Your enrollment is still waiting for HR approval." };
+    }
+    if (en[0].status === "Rejected") {
+      await conn.rollback();
+      return { status: 400, message: "Your enrollment was not approved." };
     }
 
     const agr = await agreementOn(facilityId, date);
@@ -1179,12 +1311,32 @@ export async function reviewVisit(req: AuthedRequest, res: Response): Promise<vo
       return;
     }
 
-    await conn.query(
+        await conn.query(
       `UPDATE facility_visits
        SET status = ?, confirmed_by = ?, confirmed_at = NOW(), note = COALESCE(?, note)
        WHERE visit_id = ?`,
       [decision, req.user?.userId ?? null, decision === "Rejected" ? `Rejected: ${reason}`.slice(0, 255) : null, visitId]
     );
+
+    // Keep a draft statement for that month in step with the review
+    await conn.query(
+      `UPDATE facility_statements s
+       JOIN facility_visits v ON v.visit_id = ?
+       JOIN facility_agreements a ON a.agreement_id = s.agreement_id
+       SET s.visits_count = (SELECT COUNT(*) FROM facility_visits x
+                              WHERE x.agreement_id = s.agreement_id AND x.status = 'Confirmed'
+                                AND YEAR(x.visit_date) = s.period_year AND MONTH(x.visit_date) = s.period_month),
+           s.amount = IF(a.billing_model = 'Per visit',
+                         a.rate * (SELECT COUNT(*) FROM facility_visits x
+                                    WHERE x.agreement_id = s.agreement_id AND x.status = 'Confirmed'
+                                      AND YEAR(x.visit_date) = s.period_year AND MONTH(x.visit_date) = s.period_month),
+                         s.amount)
+       WHERE s.agreement_id = v.agreement_id
+         AND s.period_year = YEAR(v.visit_date) AND s.period_month = MONTH(v.visit_date)
+         AND s.status = 'Draft'`,
+      [visitId]
+    );
+
     await conn.commit();
 
     if (decision === "Rejected") {
@@ -1303,6 +1455,45 @@ export async function markNotificationsRead(req: AuthedRequest, res: Response): 
       await pool.query("UPDATE notifications SET is_read = 1 WHERE employee_id = ?", [me]);
     }
     res.json({ message: "Marked as read." });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Database error" });
+  }
+}
+export async function listEnrollments(req: AuthedRequest, res: Response): Promise<void> {
+  const status = asText(req.query.status);
+  const facilityId = parseInt(asText(req.query.facility_id), 10) || null;
+  const search = asText(req.query.search);
+
+  try {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (["Pending", "Active", "Suspended", "Ended", "Rejected"].includes(status)) {
+      where.push("en.status = ?");
+      params.push(status);
+    }
+    if (facilityId) {
+      where.push("en.facility_id = ?");
+      params.push(facilityId);
+    }
+    if (search) {
+      where.push("(e.full_name LIKE ? OR e.employee_code LIKE ?)");
+      params.push(`%${search}%`, `%${search}%`);
+    }
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT en.enrollment_id, en.status, en.member_code, en.start_date, en.end_date, en.decision_reason,
+              f.facility_id, f.name AS facility_name, f.facility_type,
+              e.employee_id, e.full_name, e.employee_code, d.department_name
+       FROM facility_enrollments en
+       JOIN facilities f ON f.facility_id = en.facility_id
+       JOIN employees e ON e.employee_id = en.employee_id
+       JOIN departments d ON d.department_id = e.department_id
+       ${where.length ? "WHERE " + where.join(" AND ") : ""}
+       ORDER BY (en.status = 'Pending') DESC, f.name, e.full_name
+       LIMIT 500`,
+      params
+    );
+    res.json({ data: rows });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: "Database error" });

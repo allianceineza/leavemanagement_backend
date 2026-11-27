@@ -4,11 +4,12 @@ import {
   listFacilities,getFacility,createFacility,updateFacility,changeFacilityStatus,listAgreements,listExpiring,getAgreement, createAgreement,
   updateAgreement,activateAgreement,terminateAgreement,deleteAgreement,enrollMyself, enrollSomeone,listMembers,changeEnrollment,listMyMemberships,
   checkIn,recordVisitForMember,reviewVisit,listVisits,listMyVisits,listMyNotifications,markNotificationsRead,
+  listEnrollments,
 } from "../controllers/facilityController";
 import {
   listStatements,getStatement,createStatement,recalculateStatement,recordInvoice,approveStatement,markStatementPaid,deleteStatement,costReport,
 } from "../controllers/statementController";
-
+import { visitsByMonth, employeeVisitsPdf, monthlyReportPdf} from "../controllers/wellnessReportController";
 const router = Router();
 
 router.use(requireAuth);
@@ -59,4 +60,9 @@ router.post("/statements/:id/pay", hr, markStatementPaid);
 router.delete("/statements/:id", hr, deleteStatement);
 router.get("/reports/cost", staff, costReport);
 
+// HR: every enrollment, the monthly "who visited" grid, and PDFs
+router.get("/enrollments", hr, listEnrollments);
+router.get("/reports/visits", staff, visitsByMonth);
+router.get("/reports/employee/:employeeId/pdf", hr, employeeVisitsPdf);
+router.get("/reports/monthly/pdf", staff, monthlyReportPdf);
 export default router;

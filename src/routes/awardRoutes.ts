@@ -18,13 +18,13 @@ router.use(requireAuth);
 // Any logged-in person: their own awards
 router.get("/my", listMyAwards);
 
-// Award types (HR)
-router.get("/types", requireRole("HR"), listAwardTypes);
+// Award types: everyone with access to the Awards page needs to read them (HR manages them)
+router.get("/types", requireRole("HR", "Chief", "Manager"), listAwardTypes);
 router.post("/types", requireRole("HR"), createAwardType);
 router.put("/types/:id", requireRole("HR"), updateAwardType);
 
 // All awards (a manager sees their own department only)
-router.get("/types", requireRole("HR", "Chief", "Manager"), listAwardTypes);
+router.get("/", requireRole("HR", "Chief", "Manager"), listAwards);
 
 // Giving, correcting and removing awards (HR)
 router.post("/", requireRole("HR"), createAward);
